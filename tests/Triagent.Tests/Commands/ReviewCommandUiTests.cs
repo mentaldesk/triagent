@@ -113,7 +113,7 @@ public sealed class ReviewCommandUiTests
     }
 
     [Fact]
-    public async Task S_then_enter_confirms_skip_when_reason_already_present()
+    public async Task S_then_CtrlEnter_confirms_skip_when_reason_already_present()
     {
         await using var temp = new TempDb();
         var config = temp.MakeConfig(defaultRepo: Repo);
@@ -136,7 +136,7 @@ public sealed class ReviewCommandUiTests
                             if (Key.TryParse("S", out var s)) app.InjectKey(s);
                             break;
                         case 1:
-                            app.InjectKey(new Key(KeyCode.Enter));
+                            app.InjectKey(Key.Enter.WithCtrl);
                             break;
                         case 2:
                             if (Key.TryParse("Ctrl+Q", out var quit)) app.InjectKey(quit);
