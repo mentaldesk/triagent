@@ -28,12 +28,17 @@ var analyzeScorerOpt = new Option<string>("--scorer") { Description = "Scorer to
 var analyzeModelOpt = new Option<string>("--model") { Description = "Model for the scorer (e.g. sonnet, opus, gpt-5).", DefaultValueFactory = _ => config.DefaultModel };
 var analyzeBatchOpt = new Option<int>("--batch-size") { Description = "Issues per scorer call.", DefaultValueFactory = _ => config.BatchSize };
 var analyzeForceOpt = new Option<bool>("--force") { Description = "Re-score every issue regardless of timestamps." };
+var analyzeRescoreSinceOpt = new Option<string?>("--rescore-since")
+{
+    Description = "Also re-score open, non-PR-linked issues updated within this window, e.g. 14d, 2w, 72h. Ignored when --force is set.",
+};
 
 analyzeCommand.Add(analyzeRepoArg);
 analyzeCommand.Add(analyzeScorerOpt);
 analyzeCommand.Add(analyzeModelOpt);
 analyzeCommand.Add(analyzeBatchOpt);
 analyzeCommand.Add(analyzeForceOpt);
+analyzeCommand.Add(analyzeRescoreSinceOpt);
 
 analyzeCommand.SetAction(async (parseResult, ct) =>
 {
@@ -46,6 +51,17 @@ analyzeCommand.SetAction(async (parseResult, ct) =>
     var dbOverride = parseResult.GetValue(dbOption);
     if (dbOverride is not null) config.DbPath = dbOverride;
 
+    TimeSpan? rescoreSince;
+    try
+    {
+        rescoreSince = AnalyzeCommand.ParseRescoreSince(parseResult.GetValue(analyzeRescoreSinceOpt));
+    }
+    catch (ArgumentException ex)
+    {
+        AnsiConsole.MarkupLine($"[red]{ex.Message}[/]");
+        return 1;
+    }
+
     return await AnalyzeCommand.RunAsync(
         repo,
         parseResult.GetValue(analyzeScorerOpt)!,
@@ -53,7 +69,8 @@ analyzeCommand.SetAction(async (parseResult, ct) =>
         parseResult.GetValue(analyzeBatchOpt),
         parseResult.GetValue(analyzeForceOpt),
         config,
-        ct);
+        ct,
+        rescoreSince);
 });
 
 // ---- top ----

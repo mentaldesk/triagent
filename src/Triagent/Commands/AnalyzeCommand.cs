@@ -20,8 +20,11 @@ public static class AnalyzeCommand
         int batchSize,
         bool force,
         TriagentConfig config,
-        CancellationToken ct)
+        CancellationToken ct,
+        TimeSpan? rescoreSince = null)
     {
+        var rescoreCutoff = rescoreSince is { } window ? DateTimeOffset.UtcNow - window : (DateTimeOffset?)null;
+
         var tx = SentrySdk.StartTransaction("analyze", "triagent.analyze");
         SentrySdk.ConfigureScope(scope =>
         {
@@ -31,6 +34,7 @@ public static class AnalyzeCommand
             scope.SetTag("model", model);
             scope.SetTag("batch_size", batchSize.ToString());
             scope.SetTag("force", force.ToString());
+            scope.SetTag("rescore_since", rescoreSince?.ToString() ?? "none");
         });
 
         try
@@ -104,21 +108,26 @@ public static class AnalyzeCommand
 
             var toScore = openIssues
                 .Where(i => !linkedToOpenPrs.Contains(i.Number))
-                .Where(i => force || NeedsScoring(i, dbState))
+                .Where(i => force || NeedsScoring(i, dbState) || InRescoreWindow(i, rescoreCutoff))
                 .ToList();
 
             var skippedPrLinked = openIssues.Count(i => linkedToOpenPrs.Contains(i.Number));
             var skippedUnchanged = openIssues.Count - toScore.Count - skippedPrLinked;
+            var rescoredByWindow = rescoreCutoff is null
+                ? 0
+                : toScore.Count(i => !NeedsScoring(i, dbState) && InRescoreWindow(i, rescoreCutoff));
 
             SentrySdk.ConfigureScope(scope =>
             {
                 scope.SetTag("open_issues", openIssues.Count.ToString());
                 scope.SetTag("linked_pr_issues", linkedToOpenPrs.Count.ToString());
                 scope.SetTag("to_score", toScore.Count.ToString());
+                scope.SetTag("rescored_by_window", rescoredByWindow.ToString());
                 scope.SetTag("newly_closed", newlyClosed.Count.ToString());
             });
 
-            AnsiConsole.MarkupLine($"  [cyan]{toScore.Count}[/] need scoring, [grey]{skippedUnchanged}[/] unchanged, [grey]{skippedPrLinked}[/] PR-linked, [yellow]{newlyClosed.Count}[/] newly closed");
+            var rescoreNote = rescoredByWindow > 0 ? $" ([magenta]{rescoredByWindow}[/] forced by --rescore-since)" : "";
+            AnsiConsole.MarkupLine($"  [cyan]{toScore.Count}[/] need scoring{rescoreNote}, [grey]{skippedUnchanged}[/] unchanged, [grey]{skippedPrLinked}[/] PR-linked, [yellow]{newlyClosed.Count}[/] newly closed");
 
             if (toScore.Count == 0)
             {
@@ -261,6 +270,37 @@ public static class AnalyzeCommand
         if (!dbState.TryGetValue(issue.Number, out var existing)) return true;
         if (existing.LastScoredAt is null) return true;
         return issue.UpdatedAt > existing.LastScoredAt.Value;
+    }
+
+    internal static bool InRescoreWindow(GitHubIssueSummary issue, DateTimeOffset? cutoff) =>
+        cutoff is { } c && issue.UpdatedAt >= c;
+
+    /// <summary>
+    /// Parses a --rescore-since window like <c>14d</c>, <c>2w</c>, <c>72h</c>, <c>90m</c>, or a bare
+    /// number of days (<c>14</c>). Returns null for null/empty input. Throws <see cref="ArgumentException"/>
+    /// for anything unparseable or non-positive.
+    /// </summary>
+    internal static TimeSpan? ParseRescoreSince(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+
+        var text = value.Trim();
+        var unit = char.ToLowerInvariant(text[^1]);
+        var hasUnit = unit is 'd' or 'w' or 'h' or 'm';
+        var number = hasUnit ? text[..^1] : text;
+
+        if (!double.TryParse(number, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var amount) || amount <= 0)
+            throw new ArgumentException($"Invalid --rescore-since value '{value}'. Use a positive duration like 14d, 2w, 72h, or 90m.");
+
+        var span = unit switch
+        {
+            'w' => TimeSpan.FromDays(amount * 7),
+            'h' => TimeSpan.FromHours(amount),
+            'm' => TimeSpan.FromMinutes(amount),
+            _ => TimeSpan.FromDays(amount),
+        };
+
+        return span;
     }
 
     private static (string Owner, string Repo) SplitRepo(string ownerRepo)
