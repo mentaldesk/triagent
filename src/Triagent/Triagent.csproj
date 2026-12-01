@@ -14,6 +14,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>triagent</ToolCommandName>
     <PackageId>Triagent</PackageId>
+    <Version>1.1.0</Version>
     <Description>Score GitHub issues for AI-agent doability and keep the results in a local SQLite database so the analysis stays incremental.</Description>
     <Authors>mentaldesk</Authors>
     <PackageProjectUrl>https://github.com/mentaldesk/triagent</PackageProjectUrl>
