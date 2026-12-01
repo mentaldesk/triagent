@@ -4,6 +4,7 @@ using MentalDesk.Tui.Commands;
 using MentalDesk.Tui.Dialogs;
 using MentalDesk.Tui.Focus;
 using MentalDesk.Tui.Keys;
+using MentalDesk.Tui.Layout;
 using MentalDesk.Tui.Shell;
 using MentalDesk.Tui.Theming;
 using Terminal.Gui.App;
@@ -57,6 +58,9 @@ public static class ReviewCommand
         private const string FilterSkipId = "review.filter.skip";
         private const string FilterTryId = "review.filter.try";
 
+        private const string SettingsSection = "review";
+        private const int QueueWidth = 52;
+
         private static readonly FocusRegion QueueRegion = new("Queue", new CommandScope("Queue"));
         private static readonly FocusRegion DetailsRegion = new("Details", new CommandScope("Details"));
 
@@ -95,9 +99,12 @@ public static class ReviewCommand
                 Width = Dim.Fill(), Height = Dim.Fill(), ReadOnly = true, WordWrap = true,
             };
 
-            var queuePane = Panes.Create(QueueRegion.Name, _list, x: 0, width: 52);
-            var detailsPane = Panes.Create(DetailsRegion.Name, _details, x: Pos.Right(queuePane), width: Dim.Fill());
+            var queuePane = Panes.Create(QueueRegion.Name, _list);
+            var detailsPane = Panes.Create(DetailsRegion.Name, _details);
             Body.Add(queuePane, detailsPane);
+            _ = new SidePanes(shell, Body, SettingsSection)
+                .AddSide(queuePane, QueueRegion, QueueWidth)
+                .AddMain(detailsPane);
             Panes.Track(shell, QueueRegion, queuePane, _list);
             Panes.Track(shell, DetailsRegion, detailsPane, _details);
 
@@ -253,11 +260,11 @@ public static class ReviewCommand
     // A bordered pane that shows a focus border while its region has the keys (mirrors the style guide's Swatch sample).
     private static class Panes
     {
-        public static FrameView Create(string title, View content, Pos x, Dim width)
+        public static FrameView Create(string title, View content, Pos? x = null, Dim? width = null)
         {
             var pane = new FrameView
             {
-                Title = title, X = x, Width = width, Height = Dim.Fill(),
+                Title = title, X = x ?? 0, Width = width ?? Dim.Fill(), Height = Dim.Fill(),
                 CanFocus = true, BorderStyle = LineStyle.Single, TabStop = TabBehavior.TabStop,
             };
             pane.Add(content);
