@@ -38,7 +38,7 @@ public class ScorePromptTests
     }
 
     [Fact]
-    public void Caps_number_of_comments()
+    public void Includes_all_comments_without_a_cap()
     {
         var manyComments = Enumerable.Range(1, 50).Select(i => $"comment {i}").ToList();
         var prompt = ScorePrompt.Build(
@@ -46,10 +46,23 @@ public class ScorePromptTests
             new IssueForScoring(1, "t", "", "body", manyComments)
         ]);
 
-        // Cap is 10 — comment 11 onwards should not appear
+        // No cap: clarifications added late in a thread must still reach the model.
         Assert.Contains("comment 1", prompt);
-        Assert.Contains("comment 10", prompt);
-        Assert.DoesNotContain("comment 11", prompt);
+        Assert.Contains("comment 11", prompt);
+        Assert.Contains("comment 50", prompt);
+    }
+
+    [Fact]
+    public void Includes_long_comments_in_full()
+    {
+        var longComment = new string('y', 5_000);
+        var prompt = ScorePrompt.Build(
+        [
+            new IssueForScoring(1, "t", "", "body", [longComment])
+        ]);
+
+        // Comments are not truncated: a decision buried deep in a comment must survive.
+        Assert.Contains(longComment, prompt);
     }
 
     [Fact]

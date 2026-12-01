@@ -10,8 +10,6 @@ namespace Triagent.Scoring;
 public static class ScorePrompt
 {
     private const int MaxBodyChars = 2000;
-    private const int MaxCommentChars = 500;
-    private const int MaxComments = 10;
 
     public const string Rubric = """
         Score these GitHub issues for AI-agent doability.
@@ -62,15 +60,14 @@ public static class ScorePrompt
             sb.AppendLine("BODY:");
             sb.AppendLine(Truncate(issue.Body, MaxBodyChars));
 
-            var commentsToInclude = issue.Comments.Take(MaxComments).ToList();
-            if (commentsToInclude.Count > 0)
+            if (issue.Comments.Count > 0)
             {
                 sb.AppendLine();
                 sb.AppendLine("COMMENTS:");
-                for (var i = 0; i < commentsToInclude.Count; i++)
+                for (var i = 0; i < issue.Comments.Count; i++)
                 {
                     sb.Append('[').Append(i + 1).Append("] ")
-                      .AppendLine(Truncate(commentsToInclude[i], MaxCommentChars));
+                      .AppendLine(issue.Comments[i]);
                 }
             }
             sb.AppendLine();
