@@ -114,3 +114,19 @@ Try in `triagent review` that has no linked PR or assignee, or `0` if there is n
 
 - `--all` prints every such issue, one number per line, so you can start one agent per issue
 - `--json` prints the full issue rows (title, URL, scores, rationale) as a JSON array
+
+## Re-scoring recently active issues
+
+By default `analyze` only scores issues that are new or whose GitHub `updated_at`
+is newer than the stored score (and never issues linked to an open PR). After a
+change to the scoring logic you often want to re-score issues that have seen recent
+discussion, even though they were already scored since their last comment.
+
+`--rescore-since <window>` forces that:
+
+- `triagent analyze --rescore-since 14d` also re-scores every open, non-PR-linked
+  issue updated within the last 14 days.
+- Accepts `d` (days), `w` (weeks), `h` (hours), `m` (minutes), or a bare number of
+  days, e.g. `2w`, `72h`, `14`.
+- PR-linked issues are still skipped. Use `--force` to re-score everything regardless
+  of timestamps; `--rescore-since` is ignored when `--force` is set.
