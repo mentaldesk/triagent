@@ -1,8 +1,14 @@
-using System.Collections.ObjectModel;
-using System.Diagnostics;
+using MentalDesk.Tui;
+using MentalDesk.Tui.Columns;
+using MentalDesk.Tui.Commands;
+using MentalDesk.Tui.Dialogs;
+using MentalDesk.Tui.Focus;
+using MentalDesk.Tui.Keys;
+using MentalDesk.Tui.Layout;
+using MentalDesk.Tui.Shell;
+using MentalDesk.Tui.Theming;
 using Terminal.Gui.App;
-using Terminal.Gui.Drivers;
-using Terminal.Gui.Input;
+using Terminal.Gui.Drawing;
 using Terminal.Gui.ViewBase;
 using Terminal.Gui.Views;
 using Triagent.Config;
@@ -16,7 +22,8 @@ public static class ReviewCommand
     public static Task<int> RunAsync(string? repo, TriagentConfig config, CancellationToken ct)
         => RunAsync(repo, config, onAppReady: null, ct);
 
-    internal static async Task<int> RunAsync(string? repo, TriagentConfig config, Action<IApplication>? onAppReady, CancellationToken ct)
+    internal static async Task<int> RunAsync(
+        string? repo, TriagentConfig config, Action<IApplication>? onAppReady, CancellationToken ct)
     {
         await using var db = await IssueDb.OpenAsync(config.ResolvedDbPath, ct);
         var allIssues = (await db.QueryReviewQueueAsync(repo, ct)).ToList();
@@ -27,48 +34,202 @@ public static class ReviewCommand
             return 0;
         }
 
-        List<IssueRow> visibleIssues = [.. allIssues];
-        ReviewDecision? activeFilter = ParseFilter(config.ReviewFilter);
-        bool modalOpen = false;
-
+        Themes.Load();
         using IApplication app = Application.Create();
         app.Init();
+        using var shell = new AppShell(app, TerminalCursor.ForConsole());
+        using var window = new ReviewWindow(shell, db, config, allIssues, ct);
 
-        using var win = new Window { Title = "Triagent Review" };
+        onAppReady?.Invoke(app);
 
-        var list = new ListView
+        shell.Run(window);
+        return 0;
+    }
+
+    // Two panes on the shared shell: the scored queue on the left, the selected issue on the right.
+    private sealed class ReviewWindow : AppWindow
+    {
+        private const string TryId = "review.try";
+        private const string SkipId = "review.skip";
+        private const string UnreviewedId = "review.unreviewed";
+        private const string OpenId = "review.open";
+        private const string FilterAllId = "review.filter.all";
+        private const string FilterUnreviewedId = "review.filter.unreviewed";
+        private const string FilterSkipId = "review.filter.skip";
+        private const string FilterTryId = "review.filter.try";
+
+        private const string SettingsSection = "review";
+        private const int QueueWidth = 52;
+
+        private static readonly FocusRegion QueueRegion = new("Queue", new CommandScope("Queue"));
+        private static readonly FocusRegion DetailsRegion = new("Details", new CommandScope("Details"));
+
+        private static readonly RowLayout<IssueRow> Columns = new(
+            Column<IssueRow>.Text("", row => DecisionGlyph(row.ReviewDecision)),
+            Column<IssueRow>.Number("Score", row => row.Total?.ToString() ?? "-"),
+            Column<IssueRow>.Number("#", row => row.Number.ToString()),
+            Column<IssueRow>.Name("Title", row => row.Title, minWidth: 12));
+
+        private static readonly ConfirmAction SkipAction = new("Skip", ButtonKind.Primary, CtrlEnter.Key);
+
+        private readonly AppShell _shell;
+        private readonly IssueDb _db;
+        private readonly TriagentConfig _config;
+        private readonly CancellationToken _ct;
+        private readonly List<IssueRow> _allIssues;
+        private readonly ColumnTable<IssueRow> _list;
+        private readonly Terminal.Gui.Editor.Editor _details;
+        private List<IssueRow> _visible;
+        private ReviewDecision? _filter;
+
+        public ReviewWindow(AppShell shell, IssueDb db, TriagentConfig config, List<IssueRow> allIssues, CancellationToken ct)
+            : base(shell)
         {
-            X = 0,
-            Y = 0,
-            Width = 48,
-            Height = Dim.Fill(1),
+            _shell = shell;
+            _db = db;
+            _config = config;
+            _ct = ct;
+            _allIssues = allIssues;
+            _filter = ParseFilter(config.ReviewFilter);
+            _visible = FilteredIssues();
+
+            _list = new ColumnTable<IssueRow>(Columns, _visible) { Width = Dim.Fill(), Height = Dim.Fill() };
+            _details = new Terminal.Gui.Editor.Editor
+            {
+                Width = Dim.Fill(), Height = Dim.Fill(), ReadOnly = true, WordWrap = true,
+            };
+
+            var queuePane = Panes.Create(QueueRegion.Name, _list);
+            var detailsPane = Panes.Create(DetailsRegion.Name, _details);
+            Body.Add(queuePane, detailsPane);
+            _ = new SidePanes(shell, Body, SettingsSection)
+                .AddSide(queuePane, QueueRegion, QueueWidth)
+                .AddMain(detailsPane);
+            Panes.Track(shell, QueueRegion, queuePane, _list);
+            Panes.Track(shell, DetailsRegion, detailsPane, _details);
+
+            _list.ValueChanged += (_, _) => ShowSelected();
+
+            shell.Commands
+                .Register(TryId, "Mark Try", () => Decide(ReviewDecision.Try, null), QueueRegion.Scope, HasSelection)
+                .Register(SkipId, "Skip…", Skip, QueueRegion.Scope, HasSelection)
+                .Register(UnreviewedId, "Mark Unreviewed", () => Decide(ReviewDecision.None, null), QueueRegion.Scope, HasSelection)
+                .Register(OpenId, "Open in browser", Open, QueueRegion.Scope, HasSelection)
+                .Register(FilterAllId, "Show all", () => Filter(null))
+                .Register(FilterUnreviewedId, "Filter: Unreviewed", () => Filter(ReviewDecision.None))
+                .Register(FilterSkipId, "Filter: Skip", () => Filter(ReviewDecision.Skip))
+                .Register(FilterTryId, "Filter: Try", () => Filter(ReviewDecision.Try));
+
+            shell.Keys
+                .Bind("T", TryId, QueueRegion.Scope)
+                .Bind("S", SkipId, QueueRegion.Scope)
+                .Bind("U", UnreviewedId, QueueRegion.Scope)
+                .Bind("O", OpenId, QueueRegion.Scope)
+                .Bind("Ctrl+A", FilterAllId)
+                .Bind("Ctrl+U", FilterUnreviewedId)
+                .Bind("Ctrl+S", FilterSkipId)
+                .Bind("Ctrl+T", FilterTryId);
+
+            shell.Title.App = "Triagent Review";
+            ShowFilterState();
+
+            Initialized += (_, _) =>
+            {
+                shell.Focus.Focus(QueueRegion);
+                ShowSelected();
+            };
+        }
+
+        private bool HasSelection() => _list.SelectedRow is not null;
+
+        private void ShowSelected()
+        {
+            if (_list.SelectedRow is not { } issue)
+            {
+                _details.Text = _visible.Count == 0 ? $"No issues for filter: {FilterText(_filter)}" : string.Empty;
+                _shell.StatusBar.RestingText = string.Empty;
+                return;
+            }
+
+            _details.Text = Details(issue);
+            _shell.StatusBar.RestingText = $"{issue.Repo}#{issue.Number}";
+        }
+
+        private void Decide(ReviewDecision decision, string? reason)
+        {
+            if (_list.SelectedRow is not { } issue) return;
+
+            _db.SaveReviewDecisionAsync(issue.Repo, issue.Number, decision, reason, _ct).GetAwaiter().GetResult();
+            if (_db.GetAsync(issue.Repo, issue.Number, _ct).GetAwaiter().GetResult() is not { } updated)
+            {
+                _shell.ShowNews($"Couldn't save {issue.Repo}#{issue.Number}", Severity.Error);
+                return;
+            }
+
+            var at = _allIssues.FindIndex(i => i.Repo == issue.Repo && i.Number == issue.Number);
+            if (at >= 0) _allIssues[at] = updated;
+
+            _visible = FilteredIssues();
+            _list.Rows = _visible;
+            _shell.ShowMessage($"Saved {issue.Repo}#{issue.Number} → {updated.ReviewDecision.ToDisplay()}");
+            ShowSelected();
+        }
+
+        private void Skip()
+        {
+            if (_list.SelectedRow is not { } issue) return;
+
+            var field = new TextField { Text = issue.ReviewReason ?? string.Empty };
+            using var dialog = new ConfirmDialog(
+                $"Skip #{issue.Number}",
+                ["Reason for skipping:"],
+                [SkipAction],
+                field: field,
+                check: text => string.IsNullOrWhiteSpace(text) ? "A reason is needed" : null);
+            dialog.Run(_shell);
+
+            if (dialog.Confirmed)
+                Decide(ReviewDecision.Skip, field.Text);
+        }
+
+        private void Open()
+        {
+            if (_list.SelectedRow is { } issue)
+                _shell.OpenLink(issue.Url);
+        }
+
+        private void Filter(ReviewDecision? filter)
+        {
+            _filter = filter;
+            _config.ReviewFilter = FilterToConfigValue(filter);
+            _config.Save();
+            _visible = FilteredIssues();
+            _list.Rows = _visible;
+            ShowFilterState();
+            ShowSelected();
+        }
+
+        private void ShowFilterState() => _shell.StatusBar.State = $"Showing: {FilterText(_filter)}";
+
+        private List<IssueRow> FilteredIssues() =>
+            _filter is { } decision ? _allIssues.Where(i => i.ReviewDecision == decision).ToList() : [.. _allIssues];
+
+        private static string Details(IssueRow i) =>
+            $"{i.Repo}#{i.Number}\n{i.Title}\n\n" +
+            $"Score: {i.Total?.ToString() ?? "-"} (S:{i.Specificity?.ToString() ?? "-"} C:{i.Containment?.ToString() ?? "-"} " +
+            $"V:{i.Verifiability?.ToString() ?? "-"} Cl:{i.Clarity?.ToString() ?? "-"} SS:{i.SelfSufficiency?.ToString() ?? "-"})\n" +
+            $"Labels: {i.Labels}\nURL: {i.Url}\n\n" +
+            $"Rationale:\n{i.Rationale ?? "(none)"}\n\n" +
+            $"Decision: {i.ReviewDecision.ToDisplay()}\nReason: {i.ReviewReason ?? "(none)"}";
+
+        private static string DecisionGlyph(ReviewDecision decision) => decision switch
+        {
+            ReviewDecision.Try => "T",
+            ReviewDecision.Skip => "S",
+            _ => " ",
         };
 
-        var details = new TextView
-        {
-            X = Pos.Right(list),
-            Y = 0,
-            Width = Dim.Fill(),
-            Height = Dim.Fill(2),
-            ReadOnly = true,
-            WordWrap = true,
-        };
-
-        var status = new Label
-        {
-            X = 0,
-            Y = Pos.AnchorEnd(1),
-            Width = Dim.Fill(),
-            Text = "Showing: All  |  ?/F1 Help   Ctrl+Q Quit",
-        };
-
-        win.Add(list, details, status);
-
-        ObservableCollection<string> BuildListItems() => new(visibleIssues
-            .Select(i => $"[{DecisionGlyph(i.ReviewDecision)}] {i.Total,2} #{i.Number} {Trim(i.Title, 30)}")
-            .ToList());
-
-        string FilterText() => activeFilter switch
+        private static string FilterText(ReviewDecision? filter) => filter switch
         {
             null => "All",
             ReviewDecision.None => "Unreviewed",
@@ -77,7 +238,7 @@ public static class ReviewCommand
             _ => "All",
         };
 
-        static string FilterToConfigValue(ReviewDecision? filter) => filter switch
+        private static string FilterToConfigValue(ReviewDecision? filter) => filter switch
         {
             null => "all",
             ReviewDecision.None => "unreviewed",
@@ -86,402 +247,42 @@ public static class ReviewCommand
             _ => "all",
         };
 
-        void PersistFilter()
+        private static ReviewDecision? ParseFilter(string? raw) => raw?.Trim().ToLowerInvariant() switch
         {
-            config.ReviewFilter = FilterToConfigValue(activeFilter);
-            config.Save();
-        }
-
-        void RefreshList(string? preferredRepo = null, int preferredIssueNumber = -1)
-        {
-            visibleIssues = activeFilter switch
-            {
-                null => [.. allIssues],
-                _ => allIssues.Where(i => i.ReviewDecision == activeFilter.Value).ToList(),
-            };
-
-            list.SetSource(BuildListItems());
-
-            if (visibleIssues.Count == 0)
-            {
-                details.Text = $"No issues for filter: {FilterText()}";
-                status.Text = $"Showing: {FilterText()}  |  ?/F1 Help   Ctrl+Q Quit";
-                return;
-            }
-
-            var idx = 0;
-            if (preferredIssueNumber > 0)
-            {
-                var found = visibleIssues.FindIndex(i => i.Number == preferredIssueNumber && (preferredRepo is null || i.Repo == preferredRepo));
-                if (found >= 0) idx = found;
-            }
-
-            list.SelectedItem = idx;
-            UpdateDetails(idx);
-        }
-
-        int CurrentIndex() => list.SelectedItem ?? 0;
-
-        IssueRow? CurrentIssueOrNull()
-        {
-            var idx = CurrentIndex();
-            return idx >= 0 && idx < visibleIssues.Count ? visibleIssues[idx] : null;
-        }
-
-        void UpdateDetails(int idx)
-        {
-            if (idx < 0 || idx >= visibleIssues.Count)
-            {
-                details.Text = $"No issues for filter: {FilterText()}";
-                return;
-            }
-
-            var i = visibleIssues[idx];
-            details.Text =
-                $"{i.Repo}#{i.Number}\n" +
-                $"{i.Title}\n\n" +
-                $"Score: {i.Total?.ToString() ?? "-"} (S:{i.Specificity?.ToString() ?? "-"} C:{i.Containment?.ToString() ?? "-"} V:{i.Verifiability?.ToString() ?? "-"} Cl:{i.Clarity?.ToString() ?? "-"} SS:{i.SelfSufficiency?.ToString() ?? "-"})\n" +
-                $"Labels: {i.Labels}\n" +
-                $"URL: {i.Url}\n\n" +
-                $"Rationale:\n{i.Rationale ?? "(none)"}\n\n" +
-                $"Decision: {i.ReviewDecision.ToDisplay()}\n" +
-                $"Reason: {i.ReviewReason ?? "(none)"}";
-
-            status.Text = $"Showing: {FilterText()}  |  Selected #{i.Number}  |  ?/F1 Help   Ctrl+Q Quit";
-        }
-
-        void ShowHelp()
-        {
-            modalOpen = true;
-            MessageBox.Query(
-                app,
-                "Shortcuts",
-                "Issue actions:\n" +
-                "O: Open in browser\n" +
-                "S: Skip (reason required)\n" +
-                "T: Mark Try\n" +
-                "U: Mark Unreviewed\n\n" +
-                "App actions:\n" +
-                "Ctrl+Q: Quit\n" +
-                "Ctrl+A: Show All (clear filter)\n" +
-                "Ctrl+U: Filter Unreviewed\n" +
-                "Ctrl+S: Filter Skip\n" +
-                "Ctrl+T: Filter Try\n" +
-                "? or F1: Show this help",
-                "OK");
-            modalOpen = false;
-        }
-
-        async Task SetDecisionAsync(ReviewDecision decision, string? reason, string issueRepo, int number)
-        {
-            await db.SaveReviewDecisionAsync(issueRepo, number, decision, reason, ct);
-
-            var persisted = await db.GetAsync(issueRepo, number, ct);
-            if (persisted is null)
-            {
-                status.Text = $"Failed to persist decision for {issueRepo}#{number} (row not found).";
-                return;
-            }
-
-            var idx = allIssues.FindIndex(i => i.Repo == issueRepo && i.Number == number);
-            if (idx >= 0)
-                allIssues[idx] = persisted;
-
-            status.Text = $"Saved: {issueRepo}#{number} -> {persisted.ReviewDecision.ToDisplay()}";
-            RefreshList(issueRepo, number);
-        }
-
-        async Task MarkTryAsync()
-        {
-            var current = CurrentIssueOrNull();
-            if (current is null) return;
-            await SetDecisionAsync(ReviewDecision.Try, null, current.Repo, current.Number);
-        }
-
-        async Task MarkUnreviewedAsync()
-        {
-            var current = CurrentIssueOrNull();
-            if (current is null) return;
-            await SetDecisionAsync(ReviewDecision.None, null, current.Repo, current.Number);
-        }
-
-        void OpenInBrowser()
-        {
-            var current = CurrentIssueOrNull();
-            if (current is null) return;
-
-            var copied = TryCopyToClipboardOsc52(current.Url);
-            var isSsh = IsSshSession();
-
-            if (!isSsh)
-            {
-                try
-                {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = current.Url,
-                        UseShellExecute = true,
-                    });
-                    status.Text = copied
-                        ? "Opened in browser and copied URL to clipboard."
-                        : "Opened in browser.";
-                    return;
-                }
-                catch
-                {
-                    // Fall through and at least show URL + copy status.
-                }
-            }
-
-            status.Text = copied
-                ? $"Copied URL for #{current.Number}. Paste in your local browser."
-                : $"Open URL manually: {current.Url}";
-        }
-
-        async Task ShowSkipDialogAsync()
-        {
-            var current = CurrentIssueOrNull();
-            if (current is null) return;
-
-            modalOpen = true;
-
-            var reasonField = new TextField
-            {
-                X = 0,
-                Y = 0,
-                Width = Dim.Fill(),
-                Text = current.ReviewReason ?? string.Empty,
-            };
-
-            var ok = new Button { Text = "OK" };
-            var cancel = new Button { Text = "Cancel" };
-
-            using var dlg = new Dialog { Title = $"Skip #{current.Number}" };
-            dlg.Width = 70;
-            dlg.Height = 8;
-
-            dlg.Add(new Label
-            {
-                X = 0,
-                Y = 0,
-                Text = "Reason for skipping:",
-            });
-            reasonField.Y = 1;
-            dlg.Add(reasonField);
-
-            ok.X = 0;
-            ok.Y = 3;
-            cancel.X = Pos.Right(ok) + 1;
-            cancel.Y = 3;
-            dlg.Add(ok, cancel);
-
-            var completed = false;
-
-            async Task ConfirmAsync()
-            {
-                var text = reasonField.Text?.ToString();
-                if (string.IsNullOrWhiteSpace(text))
-                {
-                    MessageBox.ErrorQuery(app, "Validation", "Skip requires a reason.", "OK");
-                    return;
-                }
-
-                await SetDecisionAsync(ReviewDecision.Skip, text, current.Repo, current.Number);
-                completed = true;
-                app.RequestStop(dlg);
-            }
-
-            ok.Accepting += async (_, e) =>
-            {
-                await ConfirmAsync();
-                e.Handled = true;
-            };
-
-            cancel.Accepting += (_, e) =>
-            {
-                completed = true;
-                app.RequestStop(dlg);
-                e.Handled = true;
-            };
-
-            reasonField.KeyDown += async (_, k) =>
-            {
-                if (k.KeyCode == KeyCode.Esc)
-                {
-                    completed = true;
-                    app.RequestStop(dlg);
-                    k.Handled = true;
-                }
-                else if (k.KeyCode == KeyCode.Enter)
-                {
-                    await ConfirmAsync();
-                    k.Handled = true;
-                }
-            };
-
-            dlg.KeyDown += async (_, k) =>
-            {
-                if (k.KeyCode == KeyCode.Esc)
-                {
-                    completed = true;
-                    app.RequestStop(dlg);
-                    k.Handled = true;
-                }
-                else if (k.KeyCode == KeyCode.Enter)
-                {
-                    await ConfirmAsync();
-                    k.Handled = true;
-                }
-            };
-
-            app.Run(dlg);
-
-            if (!completed)
-                app.RequestStop(dlg);
-
-            modalOpen = false;
-            var idx = CurrentIndex();
-            UpdateDetails(idx);
-        }
-
-        list.ValueChanged += (_, e) =>
-        {
-            var idx = e.NewValue ?? 0;
-            UpdateDetails(idx);
+            null or "" or "all" => null,
+            "unreviewed" => ReviewDecision.None,
+            "skip" => ReviewDecision.Skip,
+            "try" => ReviewDecision.Try,
+            _ => null,
         };
-
-        async Task<bool> HandleShortcutAsync(Key k)
-        {
-            if (modalOpen) return false;
-
-            var baseKey = k.NoShift.NoAlt.NoCtrl.KeyCode;
-
-            if (k.IsCtrl && !k.IsAlt && k.NoCtrl.KeyCode == KeyCode.Q)
-            {
-                app.RequestStop();
-                return true;
-            }
-
-            if (k.IsCtrl && !k.IsAlt && k.NoCtrl.KeyCode == KeyCode.A)
-            {
-                activeFilter = null;
-                PersistFilter();
-                RefreshList();
-                return true;
-            }
-
-            if (k.IsCtrl && !k.IsAlt && k.NoCtrl.KeyCode == KeyCode.U)
-            {
-                activeFilter = ReviewDecision.None;
-                PersistFilter();
-                RefreshList();
-                return true;
-            }
-
-            if (k.IsCtrl && !k.IsAlt && k.NoCtrl.KeyCode == KeyCode.S)
-            {
-                activeFilter = ReviewDecision.Skip;
-                PersistFilter();
-                RefreshList();
-                return true;
-            }
-
-            if (k.IsCtrl && !k.IsAlt && k.NoCtrl.KeyCode == KeyCode.T)
-            {
-                activeFilter = ReviewDecision.Try;
-                PersistFilter();
-                RefreshList();
-                return true;
-            }
-
-            if (baseKey == KeyCode.F1)
-            {
-                ShowHelp();
-                return true;
-            }
-
-            var rune = k.AsRune.Value;
-            if (rune == '?')
-            {
-                ShowHelp();
-                return true;
-            }
-
-            if (!k.IsCtrl && !k.IsAlt && baseKey == KeyCode.O)
-            {
-                OpenInBrowser();
-                return true;
-            }
-
-            if (!k.IsCtrl && !k.IsAlt && baseKey == KeyCode.S)
-            {
-                await ShowSkipDialogAsync();
-                return true;
-            }
-
-            if (!k.IsCtrl && !k.IsAlt && baseKey == KeyCode.T)
-            {
-                await MarkTryAsync();
-                return true;
-            }
-
-            if (!k.IsCtrl && !k.IsAlt && baseKey == KeyCode.U)
-            {
-                await MarkUnreviewedAsync();
-                return true;
-            }
-
-            return false;
-        }
-
-        app.Keyboard.KeyDown += async (_, k) =>
-        {
-            if (await HandleShortcutAsync(k))
-                k.Handled = true;
-        };
-
-        onAppReady?.Invoke(app);
-
-        RefreshList();
-        app.Run(win);
-        return 0;
     }
 
-    private static ReviewDecision? ParseFilter(string? raw) => raw?.Trim().ToLowerInvariant() switch
+    // A bordered pane that shows a focus border while its region has the keys (mirrors the style guide's Swatch sample).
+    private static class Panes
     {
-        null or "" or "all" => null,
-        "unreviewed" => ReviewDecision.None,
-        "skip" => ReviewDecision.Skip,
-        "try" => ReviewDecision.Try,
-        _ => null,
-    };
-
-    private static bool IsSshSession() =>
-        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SSH_CONNECTION")) ||
-        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SSH_CLIENT")) ||
-        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SSH_TTY"));
-
-    private static bool TryCopyToClipboardOsc52(string text)
-    {
-        try
+        public static FrameView Create(string title, View content, Pos? x = null, Dim? width = null)
         {
-            var b64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text));
-            Console.Write($"\u001b]52;c;{b64}\u0007");
-            Console.Out.Flush();
-            return true;
+            var pane = new FrameView
+            {
+                Title = title, X = x ?? 0, Width = width ?? Dim.Fill(), Height = Dim.Fill(),
+                CanFocus = true, BorderStyle = LineStyle.Single, TabStop = TabBehavior.TabStop,
+            };
+            pane.Add(content);
+            return pane;
         }
-        catch
+
+        public static void Track(AppShell shell, FocusRegion region, FrameView pane, View content)
         {
+            var border = new FocusBorder(pane);
+            shell.Focus.Register(region, () => content.SetFocus(), view => Within(view as View, pane));
+            shell.Focus.RegionChanged += (_, focused) => border.Show(focused == region);
+        }
+
+        private static bool Within(View? view, View pane)
+        {
+            for (; view is not null; view = view.SuperView)
+                if (view == pane) return true;
             return false;
         }
     }
-
-    private static char DecisionGlyph(ReviewDecision decision) => decision switch
-    {
-        ReviewDecision.Try => 'T',
-        ReviewDecision.Skip => 'S',
-        _ => ' ',
-    };
-
-    private static string Trim(string s, int max) => s.Length <= max ? s : s[..(max - 1)] + "…";
 }
