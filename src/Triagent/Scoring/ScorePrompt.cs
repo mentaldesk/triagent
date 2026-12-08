@@ -31,6 +31,10 @@ public static class ScorePrompt
         5. SELF_SUFFICIENCY: understandable without extra context?
            1=needs history/reporter/expertise  2=mostly stands alone  3=fully self-contained
 
+        Ignore the "State: Needs Discussion" label: it's applied automatically to new issues from
+        maintainers. Judge whether decisions are still open from the body and comments alone, and
+        don't mention the label in the rationale.
+
         Respond with ONE raw JSON array (no markdown fences, no prose), one object per issue:
         [
           {
