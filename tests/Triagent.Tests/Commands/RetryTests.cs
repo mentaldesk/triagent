@@ -57,6 +57,7 @@ public sealed class RetryTests : IDisposable
     {
         await using var temp = new TempDb();
         await using var db = await temp.OpenAsync();
+        await IssueDbAttemptTests.SeedAsync(db, 1, ReviewDecision.Try);
 
         var result = await Retry.RunAsync(db, temp.MakeConfig(Repo), Repo, 1, null, default);
 
