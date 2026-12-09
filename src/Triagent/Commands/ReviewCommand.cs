@@ -1,3 +1,4 @@
+using System.Text;
 using MentalDesk.Tui;
 using MentalDesk.Tui.Columns;
 using MentalDesk.Tui.Commands;
@@ -14,6 +15,7 @@ using Terminal.Gui.Views;
 using Triagent.Config;
 using Triagent.Data;
 using Triagent.Models;
+using Triagent.Unblocking;
 
 namespace Triagent.Commands;
 
@@ -27,6 +29,7 @@ public static class ReviewCommand
     {
         await using var db = await IssueDb.OpenAsync(config.ResolvedDbPath, ct);
         var allIssues = (await db.QueryReviewQueueAsync(repo, ct)).ToList();
+        var latest = (await db.GetLatestAttemptsAsync(repo, ct)).ToDictionary();
 
         if (allIssues.Count == 0)
         {
@@ -38,12 +41,21 @@ public static class ReviewCommand
         using IApplication app = Application.Create();
         app.Init();
         using var shell = new AppShell(app, TerminalCursor.ForConsole());
-        using var window = new ReviewWindow(shell, db, config, allIssues, ct);
+        using var window = new ReviewWindow(shell, db, config, allIssues, latest, ct);
 
         onAppReady?.Invoke(app);
 
         shell.Run(window);
         return 0;
+    }
+
+    private enum QueueFilter
+    {
+        All,
+        Unreviewed,
+        Skip,
+        Try,
+        Stuck,
     }
 
     // Two panes on the shared shell: the scored queue on the left, the selected issue on the right.
@@ -53,10 +65,15 @@ public static class ReviewCommand
         private const string SkipId = "review.skip";
         private const string UnreviewedId = "review.unreviewed";
         private const string OpenId = "review.open";
+        private const string RetryId = "review.retry";
+        private const string NoteId = "review.note";
+        private const string ContinueId = "review.continue";
         private const string FilterAllId = "review.filter.all";
         private const string FilterUnreviewedId = "review.filter.unreviewed";
         private const string FilterSkipId = "review.filter.skip";
         private const string FilterTryId = "review.filter.try";
+        private const string FilterStuckId = "review.filter.stuck";
+        private const string StuckGlyph = "⊘";
 
         private const string SettingsSection = "review";
         private const int QueueWidth = 52;
@@ -64,25 +81,26 @@ public static class ReviewCommand
         private static readonly FocusRegion QueueRegion = new("Queue", new CommandScope("Queue"));
         private static readonly FocusRegion DetailsRegion = new("Details", new CommandScope("Details"));
 
-        private static readonly RowLayout<IssueRow> Columns = new(
-            Column<IssueRow>.Text("", row => DecisionGlyph(row.ReviewDecision)),
-            Column<IssueRow>.Number("Score", row => row.Total?.ToString() ?? "-"),
-            Column<IssueRow>.Number("#", row => row.Number.ToString()),
-            Column<IssueRow>.Name("Title", row => row.Title, minWidth: 12));
-
         private static readonly ConfirmAction SkipAction = new("Skip", ButtonKind.Primary, CtrlEnter.Key);
+        private static readonly ConfirmAction RetryAction = new("Retry", ButtonKind.Primary, CtrlEnter.Key);
+        private static readonly ConfirmAction SaveNoteAction = new("Save", ButtonKind.Primary, CtrlEnter.Key);
 
         private readonly AppShell _shell;
         private readonly IssueDb _db;
         private readonly TriagentConfig _config;
         private readonly CancellationToken _ct;
         private readonly List<IssueRow> _allIssues;
+        private readonly Dictionary<(string Repo, int Number), Attempt> _latest;
+        private readonly HashSet<(string Repo, int Number)> _releasing = [];
+        private readonly Times _times = new();
         private readonly ColumnTable<IssueRow> _list;
         private readonly Terminal.Gui.Editor.Editor _details;
         private List<IssueRow> _visible;
-        private ReviewDecision? _filter;
+        private QueueFilter _filter;
 
-        public ReviewWindow(AppShell shell, IssueDb db, TriagentConfig config, List<IssueRow> allIssues, CancellationToken ct)
+        public ReviewWindow(
+            AppShell shell, IssueDb db, TriagentConfig config, List<IssueRow> allIssues,
+            Dictionary<(string Repo, int Number), Attempt> latest, CancellationToken ct)
             : base(shell)
         {
             _shell = shell;
@@ -90,10 +108,17 @@ public static class ReviewCommand
             _config = config;
             _ct = ct;
             _allIssues = allIssues;
+            _latest = latest;
             _filter = ParseFilter(config.ReviewFilter);
             _visible = FilteredIssues();
 
-            _list = new ColumnTable<IssueRow>(Columns, _visible) { Width = Dim.Fill(), Height = Dim.Fill() };
+            var columns = new RowLayout<IssueRow>(
+                Column<IssueRow>.Text("", Glyph),
+                Column<IssueRow>.Number("Score", row => row.Total?.ToString() ?? "-"),
+                Column<IssueRow>.Number("#", row => row.Number.ToString()),
+                Column<IssueRow>.Text("Why", row => Stuck(row)?.GaveUp?.ToDisplay() ?? ""),
+                Column<IssueRow>.Name("Title", row => row.Title, minWidth: 12));
+            _list = new ColumnTable<IssueRow>(columns, _visible) { Width = Dim.Fill(), Height = Dim.Fill() };
             _details = new Terminal.Gui.Editor.Editor
             {
                 Width = Dim.Fill(), Height = Dim.Fill(), ReadOnly = true, WordWrap = true,
@@ -115,20 +140,28 @@ public static class ReviewCommand
                 .Register(SkipId, "Skip…", Skip, QueueRegion.Scope, HasSelection)
                 .Register(UnreviewedId, "Mark Unreviewed", () => Decide(ReviewDecision.None, null), QueueRegion.Scope, HasSelection)
                 .Register(OpenId, "Open in browser", Open, QueueRegion.Scope, HasSelection)
-                .Register(FilterAllId, "Show all", () => Filter(null))
-                .Register(FilterUnreviewedId, "Filter: Unreviewed", () => Filter(ReviewDecision.None))
-                .Register(FilterSkipId, "Filter: Skip", () => Filter(ReviewDecision.Skip))
-                .Register(FilterTryId, "Filter: Try", () => Filter(ReviewDecision.Try));
+                .Register(RetryId, "Retry…", RetryIssue, QueueRegion.Scope, () => SelectedStuck() is not null)
+                .Register(NoteId, "Note…", AddNote, QueueRegion.Scope, HasSelection)
+                .Register(ContinueId, "Continue in Claude", ContinueInClaude, QueueRegion.Scope, HasSession)
+                .Register(FilterAllId, "Show all", () => Filter(QueueFilter.All))
+                .Register(FilterUnreviewedId, "Filter: Unreviewed", () => Filter(QueueFilter.Unreviewed))
+                .Register(FilterSkipId, "Filter: Skip", () => Filter(QueueFilter.Skip))
+                .Register(FilterTryId, "Filter: Try", () => Filter(QueueFilter.Try))
+                .Register(FilterStuckId, "Filter: Stuck", () => Filter(QueueFilter.Stuck));
 
             shell.Keys
                 .Bind("T", TryId, QueueRegion.Scope)
                 .Bind("S", SkipId, QueueRegion.Scope)
                 .Bind("U", UnreviewedId, QueueRegion.Scope)
                 .Bind("O", OpenId, QueueRegion.Scope)
+                .Bind("R", RetryId, QueueRegion.Scope)
+                .Bind("N", NoteId, QueueRegion.Scope)
+                .Bind("C", ContinueId, QueueRegion.Scope)
                 .Bind("Ctrl+A", FilterAllId)
                 .Bind("Ctrl+U", FilterUnreviewedId)
                 .Bind("Ctrl+S", FilterSkipId)
-                .Bind("Ctrl+T", FilterTryId);
+                .Bind("Ctrl+T", FilterTryId)
+                .Bind("Ctrl+B", FilterStuckId);
 
             shell.Title.App = "Triagent Review";
             ShowFilterState();
@@ -142,6 +175,17 @@ public static class ReviewCommand
 
         private bool HasSelection() => _list.SelectedRow is not null;
 
+        private Attempt? Latest(IssueRow issue) => _latest.GetValueOrDefault((issue.Repo, issue.Number));
+
+        private Attempt? Stuck(IssueRow issue) =>
+            issue.ReviewDecision == ReviewDecision.Try && Latest(issue) is { IsStuck: true } attempt ? attempt : null;
+
+        private Attempt? SelectedStuck() => _list.SelectedRow is { } issue ? Stuck(issue) : null;
+
+        private bool HasSession() =>
+            _list.SelectedRow is { } issue && Latest(issue) is { } attempt
+            && (attempt.CliSessionId is not null || (attempt.SessionId is not null && OperatingSystem.IsMacOS()));
+
         private void ShowSelected()
         {
             if (_list.SelectedRow is not { } issue)
@@ -152,6 +196,8 @@ public static class ReviewCommand
             }
 
             _details.Text = Details(issue);
+            _details.CaretOffset = 0;
+            _details.Viewport = _details.Viewport with { Y = 0 };
             _shell.StatusBar.RestingText = $"{issue.Repo}#{issue.Number}";
         }
 
@@ -179,7 +225,7 @@ public static class ReviewCommand
         {
             if (_list.SelectedRow is not { } issue) return;
 
-            var field = new TextField { Text = issue.ReviewReason ?? string.Empty };
+            var field = new TextField { Text = issue.ReviewReason ?? Stuck(issue)?.Reason ?? string.Empty };
             using var dialog = new ConfirmDialog(
                 $"Skip #{issue.Number}",
                 ["Reason for skipping:"],
@@ -198,7 +244,94 @@ public static class ReviewCommand
                 _shell.OpenLink(issue.Url);
         }
 
-        private void Filter(ReviewDecision? filter)
+        private void RetryIssue()
+        {
+            if (_list.SelectedRow is not { } issue || Stuck(issue) is null) return;
+            if (_releasing.Contains((issue.Repo, issue.Number)))
+            {
+                _shell.ShowMessage($"Already releasing #{issue.Number}");
+                return;
+            }
+
+            var field = new TextField();
+            using var dialog = new ConfirmDialog(
+                $"Retry #{issue.Number}",
+                ["Releases the claim, so the next run picks it up.", "Note for the next run (optional):"],
+                [RetryAction],
+                field: field);
+            dialog.Run(_shell);
+            if (!dialog.Confirmed) return;
+
+            var note = field.Text;
+            _releasing.Add((issue.Repo, issue.Number));
+            _shell.ShowMessage($"Releasing #{issue.Number}…");
+            _ = Task.Run(() => Unblocking.Retry.ReleaseAsync(_config, issue.Repo, issue.Number, _ct), _ct)
+                .ContinueWith(task => _shell.App.Invoke(() => Released(issue, note, task)), TaskScheduler.Default);
+        }
+
+        private void Released(IssueRow issue, string note, Task<RetryResult> task)
+        {
+            _releasing.Remove((issue.Repo, issue.Number));
+            var result = task.IsCompletedSuccessfully
+                ? task.Result
+                : new RetryResult(false, task.Exception?.GetBaseException().Message ?? "Stopped before it finished.");
+            if (!result.Released)
+            {
+                _shell.ShowNews($"Couldn't release #{issue.Number}: {result.Output}", Severity.Error);
+                return;
+            }
+
+            Unblocking.Retry.RecordAsync(_db, issue.Repo, issue.Number, note, _ct).GetAwaiter().GetResult();
+            Reload(issue);
+            _shell.ShowNews($"Released #{issue.Number}. The next run can pick it up.");
+        }
+
+        private void AddNote()
+        {
+            if (_list.SelectedRow is not { } issue) return;
+
+            var field = new TextField();
+            using var dialog = new ConfirmDialog(
+                $"Note on #{issue.Number}",
+                ["For the next run, which reads it before it starts:"],
+                [SaveNoteAction],
+                field: field,
+                check: text => string.IsNullOrWhiteSpace(text) ? "A note needs some text" : null);
+            dialog.Run(_shell);
+            if (!dialog.Confirmed) return;
+
+            _db.AddNoteAsync(issue.Repo, issue.Number, field.Text, _ct).GetAwaiter().GetResult();
+            _shell.ShowMessage($"Saved a note on #{issue.Number}");
+            ShowSelected();
+        }
+
+        private void ContinueInClaude()
+        {
+            if (_list.SelectedRow is not { } issue || Latest(issue) is not { } attempt) return;
+
+            if (attempt.SessionId is { } session && OperatingSystem.IsMacOS())
+            {
+                var failure = ClaudeSessions.OpenInDesktop(session);
+                _shell.ShowMessage(
+                    failure is null ? $"Opened #{issue.Number}'s run in Claude" : $"Couldn't open Claude: {failure}",
+                    failure is null ? Severity.Info : Severity.Error);
+            }
+            else if (attempt.CliSessionId is { } cli)
+            {
+                _shell.Copy(ClaudeSessions.ResumeCommand(cli));
+            }
+        }
+
+        private void Reload(IssueRow issue)
+        {
+            var attempts = _db.GetAttemptsAsync(issue.Repo, issue.Number, _ct).GetAwaiter().GetResult();
+            if (attempts.Count > 0) _latest[(issue.Repo, issue.Number)] = attempts[0];
+            _visible = FilteredIssues();
+            _list.Rows = _visible;
+            ShowSelected();
+        }
+
+        private void Filter(QueueFilter filter)
         {
             _filter = filter;
             _config.ReviewFilter = FilterToConfigValue(filter);
@@ -211,50 +344,60 @@ public static class ReviewCommand
 
         private void ShowFilterState() => _shell.StatusBar.State = $"Showing: {FilterText(_filter)}";
 
-        private List<IssueRow> FilteredIssues() =>
-            _filter is { } decision ? _allIssues.Where(i => i.ReviewDecision == decision).ToList() : [.. _allIssues];
+        private List<IssueRow> FilteredIssues() => _filter switch
+        {
+            QueueFilter.Unreviewed => _allIssues.Where(i => i.ReviewDecision == ReviewDecision.None).ToList(),
+            QueueFilter.Skip => _allIssues.Where(i => i.ReviewDecision == ReviewDecision.Skip).ToList(),
+            QueueFilter.Try => _allIssues.Where(i => i.ReviewDecision == ReviewDecision.Try).ToList(),
+            QueueFilter.Stuck => _allIssues.Where(i => Stuck(i) is not null).ToList(),
+            _ => [.. _allIssues],
+        };
 
-        private static string Details(IssueRow i) =>
-            $"{i.Repo}#{i.Number}\n{i.Title}\n\n" +
+        private string Details(IssueRow i)
+        {
+            var text = new StringBuilder($"{i.Repo}#{i.Number}\n{i.Title}\n\n");
+            if (Latest(i) is { } attempt) text.Append(AttemptText(attempt)).Append("\n\n");
+            if (_db.GetNotesAsync(i.Repo, i.Number, _ct).GetAwaiter().GetResult() is { Count: > 0 } notes)
+                text.Append("Notes:\n").AppendJoin('\n', notes.Select(n => $"  {_times.Ago(n.CreatedAt)}  {n.Text}")).Append("\n\n");
+            return text.Append(Scores(i)).ToString();
+        }
+
+        private string AttemptText(Attempt a)
+        {
+            var headline = a switch
+            {
+                { GaveUp: { } category, ReleasedAt: { } released } =>
+                    $"Gave up {_times.Ago(a.EndedAt ?? a.StartedAt)}: {category.ToDisplay()}. Released {_times.Ago(released)}.",
+                { GaveUp: { } category } => $"{StuckGlyph} Gave up {_times.Ago(a.EndedAt ?? a.StartedAt)}: {category.ToDisplay()}",
+                { PrUrl: { } url } => $"Opened {url} {_times.Ago(a.EndedAt ?? a.StartedAt)}",
+                _ => $"An agent started on it {_times.Ago(a.StartedAt)}",
+            };
+            var text = new StringBuilder(headline);
+            if (a.Reason is { } reason) text.Append("\n").Append(reason);
+            if (a.Questions.Count > 0) text.Append("\n\nQuestions:\n").AppendJoin('\n', a.Questions.Select(q => $"  ? {q}"));
+            return text.ToString();
+        }
+
+        private static string Scores(IssueRow i) =>
             $"Score: {i.Total?.ToString() ?? "-"} (S:{i.Specificity?.ToString() ?? "-"} C:{i.Containment?.ToString() ?? "-"} " +
             $"V:{i.Verifiability?.ToString() ?? "-"} Cl:{i.Clarity?.ToString() ?? "-"} SS:{i.SelfSufficiency?.ToString() ?? "-"})\n" +
             $"Labels: {i.Labels}\nURL: {i.Url}\n\n" +
             $"Rationale:\n{i.Rationale ?? "(none)"}\n\n" +
             $"Decision: {i.ReviewDecision.ToDisplay()}\nReason: {i.ReviewReason ?? "(none)"}";
 
-        private static string DecisionGlyph(ReviewDecision decision) => decision switch
+        private string Glyph(IssueRow row) => Stuck(row) is not null ? StuckGlyph : row.ReviewDecision switch
         {
             ReviewDecision.Try => "T",
             ReviewDecision.Skip => "S",
             _ => " ",
         };
 
-        private static string FilterText(ReviewDecision? filter) => filter switch
-        {
-            null => "All",
-            ReviewDecision.None => "Unreviewed",
-            ReviewDecision.Skip => "Skip",
-            ReviewDecision.Try => "Try",
-            _ => "All",
-        };
+        private static string FilterText(QueueFilter filter) => filter == QueueFilter.All ? "All" : filter.ToString();
 
-        private static string FilterToConfigValue(ReviewDecision? filter) => filter switch
-        {
-            null => "all",
-            ReviewDecision.None => "unreviewed",
-            ReviewDecision.Skip => "skip",
-            ReviewDecision.Try => "try",
-            _ => "all",
-        };
+        private static string FilterToConfigValue(QueueFilter filter) => filter.ToString().ToLowerInvariant();
 
-        private static ReviewDecision? ParseFilter(string? raw) => raw?.Trim().ToLowerInvariant() switch
-        {
-            null or "" or "all" => null,
-            "unreviewed" => ReviewDecision.None,
-            "skip" => ReviewDecision.Skip,
-            "try" => ReviewDecision.Try,
-            _ => null,
-        };
+        private static QueueFilter ParseFilter(string? raw) =>
+            Enum.TryParse<QueueFilter>(raw?.Trim(), ignoreCase: true, out var filter) ? filter : QueueFilter.All;
     }
 
     // A bordered pane that shows a focus border while its region has the keys (mirrors the style guide's Swatch sample).
