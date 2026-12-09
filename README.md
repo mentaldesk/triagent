@@ -129,6 +129,10 @@ Agent runs record each attempt, so you can see which Try issues are stuck and wh
 - `triagent retry <n> [--note "…"]` runs the config's `retryScript` with the issue number, and
   `TRIAGENT_REPO` set, to release the run's claim. If it succeeds, the attempt is marked released.
 
+In `triagent review`, Ctrl+B shows only the stuck issues, marked `⊘`, with why each run gave up.
+On a stuck issue, R retries it, N adds a note, S skips it with the run's reason filled in, and
+C continues the run's own session: in the Claude app on macOS, or by copying `claude --resume <id>`.
+
 ## Re-scoring recently active issues
 
 By default `analyze` only scores issues that are new or whose GitHub `updated_at`
