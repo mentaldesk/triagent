@@ -4,7 +4,7 @@ using Triagent.Models;
 
 namespace Triagent.Data;
 
-public sealed class IssueDb : IAsyncDisposable
+public sealed partial class IssueDb : IAsyncDisposable
 {
     private const string DateFormat = "o";
     private readonly SqliteConnection _connection;
@@ -119,6 +119,8 @@ public sealed class IssueDb : IAsyncDisposable
         await using var indexCmd = _connection.CreateCommand();
         indexCmd.CommandText = indexSql;
         await indexCmd.ExecuteNonQueryAsync(ct);
+
+        await MigrateAttemptsAsync(ct);
     }
 
     private async Task TryAddColumnAsync(string sql, CancellationToken ct)

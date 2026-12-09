@@ -115,6 +115,20 @@ Try in `triagent review` that has no linked PR or assignee, or `0` if there is n
 - `--all` prints every such issue, one number per line, so you can start one agent per issue
 - `--json` prints the full issue rows (title, URL, scores, rationale) as a JSON array
 
+## When an agent gives up
+
+Agent runs record each attempt, so you can see which Try issues are stuck and why, and move them on.
+
+- A run calls `triagent attempt start <n> [--branch B]` when it claims an issue, then
+  `triagent attempt end <n> --pr <url>`, or `--gave-up decide|not-yet|close|failed|other --reason "…"`
+  with a `--question "…"` for each thing it needs from you. The Claude Desktop and Claude Code
+  session ids come from `CLAUDE_CODE_HOST_SESSION_ID` and `CLAUDE_CODE_SESSION_ID`.
+- `triagent stuck [--json]` lists Try issues whose latest attempt gave up.
+- `triagent note <n> "…"` leaves a note for the next run, which sees it in `triagent show <n>`.
+- `triagent decide <n> try|skip|unreviewed [--reason "…"]` is the review screen's T, S and U.
+- `triagent retry <n> [--note "…"]` runs the config's `retryScript` with the issue number, and
+  `TRIAGENT_REPO` set, to release the run's claim. If it succeeds, the attempt is marked released.
+
 ## Re-scoring recently active issues
 
 By default `analyze` only scores issues that are new or whose GitHub `updated_at`

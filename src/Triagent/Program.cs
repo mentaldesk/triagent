@@ -4,6 +4,7 @@ using Sentry.Extensibility;
 using Spectre.Console;
 using Triagent.Commands;
 using Triagent.Config;
+using Triagent.Models;
 
 var config = TriagentConfig.Load();
 
@@ -260,6 +261,99 @@ nextIssueCommand.SetAction(async (parseResult, ct) =>
     return await NextIssueCommand.RunAsync(repo, parseResult.GetValue(nextIssueAllOpt), parseResult.GetValue(nextIssueJsonOpt), config, ct);
 });
 
+// ---- attempt ----
+var attemptCommand = new Command("attempt", "Record an agent run's attempt at an issue.");
+var attemptStart = new Command("start", "Record that a run has claimed an issue.");
+var attemptEnd = new Command("end", "Record how a run ended: with a PR, or by giving up.");
+var attemptNumberArg = new Argument<int>("number");
+var attemptRepoOpt = new Option<string?>("--repo");
+var attemptBranchOpt = new Option<string?>("--branch") { Description = "The branch the run claimed the issue with." };
+var attemptSessionOpt = new Option<string?>("--session") { Description = $"Claude Desktop session id. Defaults to ${AttemptCommand.SessionVariable}." };
+var attemptCliSessionOpt = new Option<string?>("--cli-session") { Description = $"Claude Code session id. Defaults to ${AttemptCommand.CliSessionVariable}." };
+var attemptPrOpt = new Option<string?>("--pr") { Description = "URL of the PR the run opened." };
+var attemptGaveUpOpt = new Option<string?>("--gave-up") { Description = $"Why the run gave up: {GiveUpCategories.Choices}." };
+var attemptReasonOpt = new Option<string?>("--reason") { Description = "What stopped the run." };
+var attemptQuestionOpt = new Option<string[]>("--question") { Description = "A question for the maintainer. Repeat it for each question." };
+attemptStart.Add(attemptNumberArg);
+attemptStart.Add(attemptRepoOpt);
+attemptStart.Add(attemptBranchOpt);
+attemptStart.Add(attemptSessionOpt);
+attemptStart.Add(attemptCliSessionOpt);
+attemptEnd.Add(attemptNumberArg);
+attemptEnd.Add(attemptRepoOpt);
+attemptEnd.Add(attemptPrOpt);
+attemptEnd.Add(attemptGaveUpOpt);
+attemptEnd.Add(attemptReasonOpt);
+attemptEnd.Add(attemptQuestionOpt);
+attemptStart.SetAction(async (parseResult, ct) => await AttemptCommand.StartAsync(
+    Prepare(parseResult, attemptRepoOpt),
+    parseResult.GetValue(attemptNumberArg),
+    parseResult.GetValue(attemptBranchOpt),
+    parseResult.GetValue(attemptSessionOpt),
+    parseResult.GetValue(attemptCliSessionOpt),
+    config,
+    ct));
+attemptEnd.SetAction(async (parseResult, ct) => await AttemptCommand.EndAsync(
+    Prepare(parseResult, attemptRepoOpt),
+    parseResult.GetValue(attemptNumberArg),
+    parseResult.GetValue(attemptPrOpt),
+    parseResult.GetValue(attemptGaveUpOpt),
+    parseResult.GetValue(attemptReasonOpt),
+    parseResult.GetValue(attemptQuestionOpt) ?? [],
+    config,
+    ct));
+attemptCommand.Add(attemptStart);
+attemptCommand.Add(attemptEnd);
+
+// ---- note ----
+var noteCommand = new Command("note", "Add a note to an issue for the next agent run, which reads it in `show`.");
+var noteNumberArg = new Argument<int>("number");
+var noteTextArg = new Argument<string>("text");
+var noteRepoOpt = new Option<string?>("--repo");
+noteCommand.Add(noteNumberArg);
+noteCommand.Add(noteTextArg);
+noteCommand.Add(noteRepoOpt);
+noteCommand.SetAction(async (parseResult, ct) => await NoteCommand.RunAsync(
+    Prepare(parseResult, noteRepoOpt), parseResult.GetValue(noteNumberArg), parseResult.GetValue(noteTextArg)!, config, ct));
+
+// ---- decide ----
+var decideCommand = new Command("decide", "Mark an issue Try, Skip or Unreviewed, as the review screen does.");
+var decideNumberArg = new Argument<int>("number");
+var decideDecisionArg = new Argument<string>("decision") { Description = DecideCommand.Choices };
+var decideReasonOpt = new Option<string?>("--reason") { Description = "Why. Required for skip." };
+var decideRepoOpt = new Option<string?>("--repo");
+decideCommand.Add(decideNumberArg);
+decideCommand.Add(decideDecisionArg);
+decideCommand.Add(decideReasonOpt);
+decideCommand.Add(decideRepoOpt);
+decideCommand.SetAction(async (parseResult, ct) => await DecideCommand.RunAsync(
+    Prepare(parseResult, decideRepoOpt),
+    parseResult.GetValue(decideNumberArg),
+    parseResult.GetValue(decideDecisionArg)!,
+    parseResult.GetValue(decideReasonOpt),
+    config,
+    ct));
+
+// ---- retry ----
+var retryCommand = new Command("retry", "Release an agent's claim on an issue with config.retryScript, so a later run retries it.");
+var retryNumberArg = new Argument<int>("number");
+var retryNoteOpt = new Option<string?>("--note") { Description = "A note for the next run." };
+var retryRepoOpt = new Option<string?>("--repo");
+retryCommand.Add(retryNumberArg);
+retryCommand.Add(retryNoteOpt);
+retryCommand.Add(retryRepoOpt);
+retryCommand.SetAction(async (parseResult, ct) => await RetryCommand.RunAsync(
+    Prepare(parseResult, retryRepoOpt), parseResult.GetValue(retryNumberArg), parseResult.GetValue(retryNoteOpt), config, ct));
+
+// ---- stuck ----
+var stuckCommand = new Command("stuck", "List Try issues an agent gave up on that haven't been retried.");
+var stuckRepoOpt = new Option<string?>("--repo") { Description = "Filter to a single repo (defaults to config.defaultRepo)." };
+var stuckJsonOpt = new Option<bool>("--json") { Description = "Print each issue and its latest attempt as JSON." };
+stuckCommand.Add(stuckRepoOpt);
+stuckCommand.Add(stuckJsonOpt);
+stuckCommand.SetAction(async (parseResult, ct) => await StuckCommand.RunAsync(
+    Prepare(parseResult, stuckRepoOpt), parseResult.GetValue(stuckJsonOpt), config, ct));
+
 root.Add(analyzeCommand);
 root.Add(topCommand);
 root.Add(showCommand);
@@ -269,6 +363,11 @@ root.Add(reposCommand);
 root.Add(reviewCommand);
 root.Add(linkedReposCommand);
 root.Add(nextIssueCommand);
+root.Add(attemptCommand);
+root.Add(noteCommand);
+root.Add(decideCommand);
+root.Add(retryCommand);
+root.Add(stuckCommand);
 
 var parseResult = root.Parse(args);
 
@@ -297,6 +396,12 @@ if (!string.IsNullOrWhiteSpace(sentryDsn))
 }
 
 return await InvokeRootAsync(parseResult);
+
+string? Prepare(ParseResult parseResult, Option<string?> repoOption)
+{
+    if (parseResult.GetValue(dbOption) is { } dbOverride) config.DbPath = dbOverride;
+    return parseResult.GetValue(repoOption) ?? config.DefaultRepo;
+}
 
 static async Task<int> InvokeRootAsync(ParseResult parseResult)
 {

@@ -25,6 +25,11 @@ public sealed class TriagentConfig
     public List<string> LinkedPrRepos { get; set; } = new();
 
     /// <summary>
+    /// Run by <c>triagent retry</c> with the issue number to release an agent's claim on it.
+    /// </summary>
+    public string? RetryScript { get; set; }
+
+    /// <summary>
     /// Path this config was loaded from. <see cref="Save()"/> writes back here.
     /// Set by <see cref="Load(string?)"/> / <see cref="Save(TriagentConfig, string)"/>.
     /// Not serialized.
@@ -34,6 +39,9 @@ public sealed class TriagentConfig
 
     [JsonIgnore]
     public string ResolvedDbPath => ExpandHome(DbPath);
+
+    [JsonIgnore]
+    public string? ResolvedRetryScript => string.IsNullOrWhiteSpace(RetryScript) ? null : ExpandHome(RetryScript.Trim());
 
     public static string DefaultConfigPath =>
         Path.Combine(GetHomeDirectory(), ".triagent", "config.json");
