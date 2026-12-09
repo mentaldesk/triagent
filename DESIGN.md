@@ -102,6 +102,32 @@ CREATE TABLE issues (
 
 CREATE INDEX idx_issues_total      ON issues(repo, state, total DESC);
 CREATE INDEX idx_issues_state      ON issues(repo, state);
+
+-- One agent run at an issue. The latest attempt per issue decides whether it's stuck.
+CREATE TABLE attempts (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo                 TEXT NOT NULL,
+  number               INTEGER NOT NULL,
+  started_at           TEXT NOT NULL,
+  ended_at             TEXT,                     -- null while running
+  branch               TEXT,                     -- the claim branch
+  session_id           TEXT,                     -- Claude Desktop session
+  cli_session_id       TEXT,                     -- for `claude --resume`
+  pr_url               TEXT,                     -- ended with a PR, or
+  gave_up              TEXT,                     -- 'decide' | 'not-yet' | 'close' | 'failed' | 'other'
+  reason               TEXT,
+  questions            TEXT NOT NULL DEFAULT '[]', -- JSON array
+  released_at          TEXT                      -- set by `retry`
+);
+
+-- Notes for the next run, printed by `show`.
+CREATE TABLE notes (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo                 TEXT NOT NULL,
+  number               INTEGER NOT NULL,
+  created_at           TEXT NOT NULL,
+  text                 TEXT NOT NULL
+);
 ```
 
 Default DB location: `~/.triagent/triagent.db`. Overridable with `--db <path>`.
@@ -154,6 +180,12 @@ triagent stats     [--repo R] [--include-closed]
 triagent export    [--repo R] [--format tsv|csv|json] [--output PATH]
 triagent repos     -- list repos tracked in the DB
 triagent next-issue [--repo R] [--all] [--json]
+triagent attempt start <number> [--repo R] [--branch B] [--session S] [--cli-session C]
+triagent attempt end   <number> [--repo R] (--pr URL | --gave-up CATEGORY --reason TEXT [--question TEXT]...)
+triagent stuck     [--repo R] [--json]
+triagent note      <number> <text> [--repo R]
+triagent decide    <number> try|skip|unreviewed [--reason TEXT] [--repo R]
+triagent retry     <number> [--note TEXT] [--repo R]
 triagent linked-repos list   [--repo R]
 triagent linked-repos set    [--repo R] <owner/repo>...
 triagent linked-repos add    [--repo R] <owner/repo>...
@@ -178,6 +210,9 @@ Default `--repo` can be set in a config file so day-to-day commands don't need i
   ]
 }
 ```
+
+`retryScript` is what `triagent retry <n>` runs, with the issue number as its argument and
+`TRIAGENT_REPO` set, to release an agent run's claim on the issue.
 
 `linkedPrRepos` remains supported as a compatibility fallback/seed value. Effective
 linked-repo mapping is stored per analyzed target repo in the local DB.

@@ -2,6 +2,7 @@ using Sentry;
 using Spectre.Console;
 using Triagent.Config;
 using Triagent.Data;
+using Triagent.Models;
 
 namespace Triagent.Commands;
 
@@ -61,6 +62,8 @@ public static class ShowCommand
         grid.AddRow("[bold]Clarity[/]", row.Clarity?.ToString() ?? "-");
         grid.AddRow("[bold]Self-sufficiency[/]", row.SelfSufficiency?.ToString() ?? "-");
         grid.AddRow("[bold]Rationale[/]", Markup.Escape(row.Rationale ?? "-"));
+        grid.AddRow("[bold]Notes[/]", Markup.Escape(NotesText(await db.GetNotesAsync(repo, number, ct))));
+        grid.AddRow("[bold]Attempts[/]", Markup.Escape(AttemptsText(await db.GetAttemptsAsync(repo, number, ct))));
 
             AnsiConsole.Write(grid);
             tx.Finish(SpanStatus.Ok);
@@ -72,4 +75,31 @@ public static class ShowCommand
             throw;
         }
     }
+
+    internal static string NotesText(IReadOnlyList<IssueNote> notes) =>
+        notes.Count == 0 ? "-" : string.Join('\n', notes.Select(n => $"{n.CreatedAt:u}  {n.Text}"));
+
+    internal static string AttemptsText(IReadOnlyList<Attempt> attempts)
+    {
+        if (attempts.Count == 0) return "-";
+
+        var lines = new List<string>();
+        foreach (var a in attempts)
+        {
+            lines.Add($"{a.StartedAt:u}  {Outcome(a)}");
+            if (a.Reason is { } reason) lines.Add($"  {reason}");
+            lines.AddRange(a.Questions.Select(q => $"  ? {q}"));
+            if (a.SessionId is not null) lines.Add($"  Session: {a.SessionId}");
+            if (a.CliSessionId is not null) lines.Add($"  Resume: claude --resume {a.CliSessionId}");
+        }
+        return string.Join('\n', lines);
+    }
+
+    private static string Outcome(Attempt a) => a switch
+    {
+        { GaveUp: { } category, ReleasedAt: { } at } => $"Gave up: {category.ToDisplay()}, released {at:u}",
+        { GaveUp: { } category } => $"Gave up: {category.ToDisplay()}",
+        { PrUrl: { } url } => $"Opened {url}",
+        _ => "Running",
+    };
 }
