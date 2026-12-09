@@ -133,6 +133,11 @@ In `triagent review`, Ctrl+B shows only the stuck issues, marked `⊘`, with why
 On a stuck issue, R retries it, N adds a note, S skips it with the run's reason filled in, and
 C continues the run's own session: in the Claude app on macOS, or by copying `claude --resume <id>`.
 
+Ctrl+G A opens the Assistant beside the details, to work through the selected issue with Claude Code:
+the options, what's missing, or what to tell the next run. Each question carries the issue, its
+attempts and its notes. The agent changes things only with `triagent note`, `retry` and `decide`,
+and asks before each one.
+
 ## Re-scoring recently active issues
 
 By default `analyze` only scores issues that are new or whose GitHub `updated_at`

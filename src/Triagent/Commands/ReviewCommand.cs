@@ -1,5 +1,7 @@
 using System.Text;
+using System.Text.Json.Nodes;
 using MentalDesk.Tui;
+using MentalDesk.Tui.Assistant;
 using MentalDesk.Tui.Columns;
 using MentalDesk.Tui.Commands;
 using MentalDesk.Tui.Dialogs;
@@ -25,7 +27,8 @@ public static class ReviewCommand
         => RunAsync(repo, config, onAppReady: null, ct);
 
     internal static async Task<int> RunAsync(
-        string? repo, TriagentConfig config, Action<IApplication>? onAppReady, CancellationToken ct)
+        string? repo, TriagentConfig config, Action<IApplication>? onAppReady, CancellationToken ct,
+        IAgentLauncher? agents = null)
     {
         await using var db = await IssueDb.OpenAsync(config.ResolvedDbPath, ct);
         var allIssues = (await db.QueryReviewQueueAsync(repo, ct)).ToList();
@@ -41,7 +44,7 @@ public static class ReviewCommand
         using IApplication app = Application.Create();
         app.Init();
         using var shell = new AppShell(app, TerminalCursor.ForConsole());
-        using var window = new ReviewWindow(shell, db, config, allIssues, latest, ct);
+        using var window = new ReviewWindow(shell, db, config, repo, allIssues, latest, agents ?? new ProcessLauncher(), ct);
 
         onAppReady?.Invoke(app);
 
@@ -73,13 +76,16 @@ public static class ReviewCommand
         private const string FilterSkipId = "review.filter.skip";
         private const string FilterTryId = "review.filter.try";
         private const string FilterStuckId = "review.filter.stuck";
+        private const string AssistantId = "review.assistant";
         private const string StuckGlyph = "⊘";
 
         private const string SettingsSection = "review";
         private const int QueueWidth = 52;
+        private const int AssistantWidth = 56;
 
         private static readonly FocusRegion QueueRegion = new("Queue", new CommandScope("Queue"));
         private static readonly FocusRegion DetailsRegion = new("Details", new CommandScope("Details"));
+        private static readonly FocusRegion AssistantRegion = new("Assistant", new CommandScope("Assistant"));
 
         private static readonly ConfirmAction SkipAction = new("Skip", ButtonKind.Primary, CtrlEnter.Key);
         private static readonly ConfirmAction RetryAction = new("Retry", ButtonKind.Primary, CtrlEnter.Key);
@@ -88,6 +94,10 @@ public static class ReviewCommand
         private readonly AppShell _shell;
         private readonly IssueDb _db;
         private readonly TriagentConfig _config;
+        private readonly string? _repo;
+        private readonly AssistantController _assistantController;
+        private readonly AssistantPane _assistant;
+        private bool _wasAnswering;
         private readonly CancellationToken _ct;
         private readonly List<IssueRow> _allIssues;
         private readonly Dictionary<(string Repo, int Number), Attempt> _latest;
@@ -99,13 +109,14 @@ public static class ReviewCommand
         private QueueFilter _filter;
 
         public ReviewWindow(
-            AppShell shell, IssueDb db, TriagentConfig config, List<IssueRow> allIssues,
-            Dictionary<(string Repo, int Number), Attempt> latest, CancellationToken ct)
+            AppShell shell, IssueDb db, TriagentConfig config, string? repo, List<IssueRow> allIssues,
+            Dictionary<(string Repo, int Number), Attempt> latest, IAgentLauncher agents, CancellationToken ct)
             : base(shell)
         {
             _shell = shell;
             _db = db;
             _config = config;
+            _repo = repo;
             _ct = ct;
             _allIssues = allIssues;
             _latest = latest;
@@ -124,14 +135,32 @@ public static class ReviewCommand
                 Width = Dim.Fill(), Height = Dim.Fill(), ReadOnly = true, WordWrap = true,
             };
 
+            _assistantController = new AssistantController(agents, AssistantSessions.ForApp("triagent"), shell.App.Invoke, new Conversation())
+            {
+                SessionMeta = new JsonObject
+                {
+                    ["systemPrompt"] = new JsonObject { ["append"] = AssistantBrief.SystemPrompt(AssistantBrief.Command(Environment.ProcessPath)) },
+                },
+            };
+            _assistantController.Configure(AgentSpec.ClaudeCode);
+            _assistantController.OpenFolder(Environment.CurrentDirectory);
+            _assistantController.Changed += (_, _) => ReloadAfterAnswer();
+            _assistant = new AssistantPane(_assistantController)
+            {
+                Height = Dim.Fill(), Visible = false, Place = "triagent",
+                Prompt = (question, _) => _list.SelectedRow is { } issue ? AssistantBrief.Prompt(question, issue, Details(issue)) : null,
+            };
+
             var queuePane = Panes.Create(QueueRegion.Name, _list);
             var detailsPane = Panes.Create(DetailsRegion.Name, _details);
-            Body.Add(queuePane, detailsPane);
+            Body.Add(queuePane, detailsPane, _assistant);
             _ = new SidePanes(shell, Body, SettingsSection)
                 .AddSide(queuePane, QueueRegion, QueueWidth)
-                .AddMain(detailsPane);
+                .AddMain(detailsPane)
+                .AddSide(_assistant, AssistantRegion, width => Math.Min(AssistantWidth, width / 3));
             Panes.Track(shell, QueueRegion, queuePane, _list);
             Panes.Track(shell, DetailsRegion, detailsPane, _details);
+            _assistant.Attach(shell, AssistantRegion);
 
             _list.ValueChanged += (_, _) => ShowSelected();
 
@@ -147,7 +176,8 @@ public static class ReviewCommand
                 .Register(FilterUnreviewedId, "Filter: Unreviewed", () => Filter(QueueFilter.Unreviewed))
                 .Register(FilterSkipId, "Filter: Skip", () => Filter(QueueFilter.Skip))
                 .Register(FilterTryId, "Filter: Try", () => Filter(QueueFilter.Try))
-                .Register(FilterStuckId, "Filter: Stuck", () => Filter(QueueFilter.Stuck));
+                .Register(FilterStuckId, "Filter: Stuck", () => Filter(QueueFilter.Stuck))
+                .Register(AssistantId, "Assistant", ToggleAssistant);
 
             shell.Keys
                 .Bind("T", TryId, QueueRegion.Scope)
@@ -161,7 +191,8 @@ public static class ReviewCommand
                 .Bind("Ctrl+U", FilterUnreviewedId)
                 .Bind("Ctrl+S", FilterSkipId)
                 .Bind("Ctrl+T", FilterTryId)
-                .Bind("Ctrl+B", FilterStuckId);
+                .Bind("Ctrl+B", FilterStuckId)
+                .Bind("Ctrl+G A", AssistantId);
 
             shell.Title.App = "Triagent Review";
             ShowFilterState();
@@ -188,6 +219,7 @@ public static class ReviewCommand
 
         private void ShowSelected()
         {
+            _assistant.NextContext = _list.SelectedRow is { } selected ? AssistantBrief.Context(selected) : null;
             if (_list.SelectedRow is not { } issue)
             {
                 _details.Text = _visible.Count == 0 ? $"No issues for filter: {FilterText(_filter)}" : string.Empty;
@@ -282,7 +314,7 @@ public static class ReviewCommand
             }
 
             Unblocking.Retry.RecordAsync(_db, issue.Repo, issue.Number, note, _ct).GetAwaiter().GetResult();
-            Reload(issue);
+            ReloadAttempt(issue);
             _shell.ShowNews($"Released #{issue.Number}. The next run can pick it up.");
         }
 
@@ -322,7 +354,43 @@ public static class ReviewCommand
             }
         }
 
-        private void Reload(IssueRow issue)
+        private void ToggleAssistant()
+        {
+            _assistant.Visible = !_assistant.Visible;
+            if (!_assistant.Visible)
+            {
+                _shell.Focus.Focus(QueueRegion);
+                return;
+            }
+            _shell.Focus.Focus(AssistantRegion);
+            _ = _assistantController.EnsureStartedAsync().ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+        }
+
+        // The agent changes things through triagent's commands, so they're read back after each answer.
+        private void ReloadAfterAnswer()
+        {
+            var answering = _assistantController.IsAnswering;
+            if (_wasAnswering && !answering)
+            {
+                _allIssues.Clear();
+                _allIssues.AddRange(_db.QueryReviewQueueAsync(_repo, _ct).GetAwaiter().GetResult());
+                _latest.Clear();
+                foreach (var (key, attempt) in _db.GetLatestAttemptsAsync(_repo, _ct).GetAwaiter().GetResult())
+                    _latest[key] = attempt;
+                _visible = FilteredIssues();
+                _list.Rows = _visible;
+                ShowSelected();
+            }
+            _wasAnswering = answering;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _assistantController.Dispose();
+            base.Dispose(disposing);
+        }
+
+        private void ReloadAttempt(IssueRow issue)
         {
             var attempts = _db.GetAttemptsAsync(issue.Repo, issue.Number, _ct).GetAwaiter().GetResult();
             if (attempts.Count > 0) _latest[(issue.Repo, issue.Number)] = attempts[0];
