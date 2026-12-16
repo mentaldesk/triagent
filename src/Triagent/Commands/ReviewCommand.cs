@@ -5,6 +5,7 @@ using MentalDesk.Tui.Assistant;
 using MentalDesk.Tui.Columns;
 using MentalDesk.Tui.Commands;
 using MentalDesk.Tui.Dialogs;
+using MentalDesk.Tui.Filtering;
 using MentalDesk.Tui.Focus;
 using MentalDesk.Tui.Keys;
 using MentalDesk.Tui.Layout;
@@ -77,12 +78,16 @@ public static class ReviewCommand
         private const string FilterTryId = "review.filter.try";
         private const string FilterStuckId = "review.filter.stuck";
         private const string AssistantId = "review.assistant";
+        private const string FilterTextId = "review.filter.text";
+        private const string FilterMatchesId = "review.filter.matches";
+        private const string FilterCloseId = "review.filter.close";
         private const string StuckGlyph = "⊘";
 
         private const string SettingsSection = "review";
         private const int QueueWidth = 52;
         private const int AssistantWidth = 56;
 
+        private static readonly FocusRegion FilterRegion = new("Filter", new CommandScope("Filter"));
         private static readonly FocusRegion QueueRegion = new("Queue", new CommandScope("Queue"));
         private static readonly FocusRegion DetailsRegion = new("Details", new CommandScope("Details"));
         private static readonly FocusRegion AssistantRegion = new("Assistant", new CommandScope("Assistant"));
@@ -104,6 +109,10 @@ public static class ReviewCommand
         private readonly HashSet<(string Repo, int Number)> _releasing = [];
         private readonly Times _times = new();
         private readonly ColumnTable<IssueRow> _list;
+        private readonly QueueFilterBar _filterBar = new() { Width = Dim.Fill() };
+        private readonly Label _noMatches = new() { Text = "(no matches)", Enabled = false, Visible = false };
+        private (string Repo, int Number)? _beforeFilter;
+        private bool _picked;
         private readonly Terminal.Gui.Editor.Editor _details;
         private List<IssueRow> _visible;
         private QueueFilter _filter;
@@ -129,7 +138,12 @@ public static class ReviewCommand
                 Column<IssueRow>.Number("#", row => row.Number.ToString()),
                 Column<IssueRow>.Text("Why", row => Stuck(row)?.GaveUp?.ToDisplay() ?? ""),
                 Column<IssueRow>.Name("Title", row => row.Title, minWidth: 12));
-            _list = new ColumnTable<IssueRow>(columns, _visible) { Width = Dim.Fill(), Height = Dim.Fill() };
+            _list = new ColumnTable<IssueRow>(columns, _visible)
+            {
+                Y = Pos.Func(_ => FilterRows()), Width = Dim.Fill(), Height = Dim.Fill(),
+            };
+            _noMatches.X = 1;
+            _noMatches.Y = Pos.Func(_ => FilterRows() + 1);
             _details = new Terminal.Gui.Editor.Editor
             {
                 Width = Dim.Fill(), Height = Dim.Fill(), ReadOnly = true, WordWrap = true,
@@ -152,17 +166,23 @@ public static class ReviewCommand
             };
 
             var queuePane = Panes.Create(QueueRegion.Name, _list);
+            queuePane.Add(_filterBar, _noMatches);
             var detailsPane = Panes.Create(DetailsRegion.Name, _details);
             Body.Add(queuePane, detailsPane, _assistant);
             _ = new SidePanes(shell, Body, SettingsSection)
                 .AddSide(queuePane, QueueRegion, QueueWidth)
                 .AddMain(detailsPane)
                 .AddSide(_assistant, AssistantRegion, width => Math.Min(AssistantWidth, width / 3));
-            Panes.Track(shell, QueueRegion, queuePane, _list);
+            TrackQueue(queuePane);
             Panes.Track(shell, DetailsRegion, detailsPane, _details);
             _assistant.Attach(shell, AssistantRegion);
 
-            _list.ValueChanged += (_, _) => ShowSelected();
+            _list.ValueChanged += (_, _) =>
+            {
+                if (_list.HasFocus) _picked = true;
+                ShowSelected();
+            };
+            _filterBar.Field.TextChanged += (_, _) => Filtered();
 
             shell.Commands
                 .Register(TryId, "Mark Try", () => Decide(ReviewDecision.Try, null), QueueRegion.Scope, HasSelection)
@@ -177,7 +197,10 @@ public static class ReviewCommand
                 .Register(FilterSkipId, "Filter: Skip", () => Filter(QueueFilter.Skip))
                 .Register(FilterTryId, "Filter: Try", () => Filter(QueueFilter.Try))
                 .Register(FilterStuckId, "Filter: Stuck", () => Filter(QueueFilter.Stuck))
-                .Register(AssistantId, "Assistant", ToggleAssistant);
+                .Register(AssistantId, "Assistant", ToggleAssistant)
+                .Register(FilterTextId, "Filter issues", OpenFilter, isEnabled: InQueue)
+                .Register(FilterMatchesId, "Go to the matching issues", ToMatches, FilterRegion.Scope, () => _visible.Count > 0)
+                .Register(FilterCloseId, "Close the filter", CloseFilter, isEnabled: () => _filterBar.Visible && InQueue());
 
             shell.Keys
                 .Bind("T", TryId, QueueRegion.Scope)
@@ -192,7 +215,13 @@ public static class ReviewCommand
                 .Bind("Ctrl+S", FilterSkipId)
                 .Bind("Ctrl+T", FilterTryId)
                 .Bind("Ctrl+B", FilterStuckId)
-                .Bind("Ctrl+G A", AssistantId);
+                .Bind("Ctrl+G A", AssistantId)
+                .Bind("Ctrl+F", FilterTextId, QueueRegion.Scope)
+                .Bind("Ctrl+F", FilterTextId, FilterRegion.Scope)
+                .Bind("CursorDown", FilterMatchesId, FilterRegion.Scope)
+                .Bind("Tab", FilterMatchesId, FilterRegion.Scope)
+                .Bind("Esc", FilterCloseId, QueueRegion.Scope)
+                .Bind("Esc", FilterCloseId, FilterRegion.Scope);
 
             shell.Title.App = "Triagent Review";
             ShowFilterState();
@@ -222,7 +251,7 @@ public static class ReviewCommand
             _assistant.NextContext = _list.SelectedRow is { } selected ? AssistantBrief.Context(selected) : null;
             if (_list.SelectedRow is not { } issue)
             {
-                _details.Text = _visible.Count == 0 ? $"No issues for filter: {FilterText(_filter)}" : string.Empty;
+                _details.Text = _visible.Count == 0 && Query.Length == 0 ? $"No issues for filter: {FilterText(_filter)}" : string.Empty;
                 _shell.StatusBar.RestingText = string.Empty;
                 return;
             }
@@ -247,8 +276,7 @@ public static class ReviewCommand
             var at = _allIssues.FindIndex(i => i.Repo == issue.Repo && i.Number == issue.Number);
             if (at >= 0) _allIssues[at] = updated;
 
-            _visible = FilteredIssues();
-            _list.Rows = _visible;
+            Refresh();
             _shell.ShowMessage($"Saved {issue.Repo}#{issue.Number} → {updated.ReviewDecision.ToDisplay()}");
             ShowSelected();
         }
@@ -377,8 +405,7 @@ public static class ReviewCommand
                 _latest.Clear();
                 foreach (var (key, attempt) in _db.GetLatestAttemptsAsync(_repo, _ct).GetAwaiter().GetResult())
                     _latest[key] = attempt;
-                _visible = FilteredIssues();
-                _list.Rows = _visible;
+                Refresh();
                 ShowSelected();
             }
             _wasAnswering = answering;
@@ -394,8 +421,7 @@ public static class ReviewCommand
         {
             var attempts = _db.GetAttemptsAsync(issue.Repo, issue.Number, _ct).GetAwaiter().GetResult();
             if (attempts.Count > 0) _latest[(issue.Repo, issue.Number)] = attempts[0];
-            _visible = FilteredIssues();
-            _list.Rows = _visible;
+            Refresh();
             ShowSelected();
         }
 
@@ -404,22 +430,104 @@ public static class ReviewCommand
             _filter = filter;
             _config.ReviewFilter = FilterToConfigValue(filter);
             _config.Save();
-            _visible = FilteredIssues();
-            _list.Rows = _visible;
+            Refresh();
             ShowFilterState();
             ShowSelected();
         }
 
         private void ShowFilterState() => _shell.StatusBar.State = $"Showing: {FilterText(_filter)}";
 
-        private List<IssueRow> FilteredIssues() => _filter switch
+        private List<IssueRow> FilteredIssues() => [.. _allIssues.Where(i => Shown(i) && Matches(i))];
+
+        private bool Shown(IssueRow i) => _filter switch
         {
-            QueueFilter.Unreviewed => _allIssues.Where(i => i.ReviewDecision == ReviewDecision.None).ToList(),
-            QueueFilter.Skip => _allIssues.Where(i => i.ReviewDecision == ReviewDecision.Skip).ToList(),
-            QueueFilter.Try => _allIssues.Where(i => i.ReviewDecision == ReviewDecision.Try).ToList(),
-            QueueFilter.Stuck => _allIssues.Where(i => Stuck(i) is not null).ToList(),
-            _ => [.. _allIssues],
+            QueueFilter.Unreviewed => i.ReviewDecision == ReviewDecision.None,
+            QueueFilter.Skip => i.ReviewDecision == ReviewDecision.Skip,
+            QueueFilter.Try => i.ReviewDecision == ReviewDecision.Try,
+            QueueFilter.Stuck => Stuck(i) is not null,
+            _ => true,
         };
+
+        private bool Matches(IssueRow i) => Query.Length == 0 || ListFilter.Score(Query, $"#{i.Number} {i.Title}") is not null;
+
+        private string Query => _filterBar.Visible ? _filterBar.Field.Text.TrimStart('#').Trim() : string.Empty;
+
+        private void Refresh()
+        {
+            _visible = FilteredIssues();
+            _list.Rows = _visible;
+            _noMatches.Visible = _visible.Count == 0 && Query.Length > 0;
+            _filterBar.Count = Query.Length == 0 ? string.Empty : _visible.Count switch
+            {
+                0 => "No results",
+                1 => "1 issue",
+                var n => $"{n:N0} issues",
+            };
+        }
+
+        private int FilterRows() => _filterBar.Visible ? QueueFilterBar.Rows : 0;
+
+        private bool InQueue() => _shell.Focus.Region == QueueRegion || _shell.Focus.Region == FilterRegion;
+
+        private void OpenFilter()
+        {
+            if (!_filterBar.Visible)
+            {
+                _beforeFilter = _list.SelectedRow is { } issue ? (issue.Repo, issue.Number) : null;
+                _picked = false;
+                _filterBar.Visible = true;
+                _filterBar.SuperView?.SetNeedsLayout();
+            }
+            _shell.Focus.Focus(FilterRegion);
+            _filterBar.Field.SelectAll();
+        }
+
+        private void Filtered()
+        {
+            Refresh();
+            _picked = false;
+            Select(0);
+            ShowSelected();
+        }
+
+        private void ToMatches()
+        {
+            Select(0);
+            _shell.Focus.Focus(QueueRegion);
+            _picked = true;
+        }
+
+        // Back to the whole queue, on the issue picked from the narrowed one, or else the one selected before.
+        private void CloseFilter()
+        {
+            var keep = _picked && _list.SelectedRow is { } picked ? (picked.Repo, picked.Number) : _beforeFilter;
+            _filterBar.Visible = false;
+            _filterBar.Field.Text = string.Empty;
+            _filterBar.SuperView?.SetNeedsLayout();
+            Refresh();
+            if (keep is { } issue)
+                Select(_visible.FindIndex(i => i.Repo == issue.Repo && i.Number == issue.Number));
+            _shell.Focus.Focus(QueueRegion);
+            ShowSelected();
+        }
+
+        private void Select(int row)
+        {
+            if (row < 0 || row >= _visible.Count) return;
+            _list.SetSelection(0, row, false);
+            _list.EnsureCursorIsVisible();
+            _list.SetNeedsDraw();
+        }
+
+        // The bar is a region of its own, so letters typed into it don't run the queue's letter keys.
+        private void TrackQueue(FrameView queuePane)
+        {
+            var border = new FocusBorder(queuePane);
+            _shell.Focus.Register(FilterRegion, () => _filterBar.Visible && _filterBar.Field.SetFocus(), view => Panes.Within(view as View, _filterBar));
+            _shell.Focus.Register(QueueRegion, () => _list.SetFocus(),
+                view => Panes.Within(view as View, queuePane) && !Panes.Within(view as View, _filterBar));
+            _shell.Focus.RegionChanged += (_, focused) => border.Show(focused == QueueRegion || focused == FilterRegion);
+        }
 
         private string Details(IssueRow i)
         {
@@ -489,7 +597,7 @@ public static class ReviewCommand
             shell.Focus.RegionChanged += (_, focused) => border.Show(focused == region);
         }
 
-        private static bool Within(View? view, View pane)
+        public static bool Within(View? view, View pane)
         {
             for (; view is not null; view = view.SuperView)
                 if (view == pane) return true;
